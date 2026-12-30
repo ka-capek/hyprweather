@@ -15,6 +15,17 @@ contextBridge.exposeInMainWorld('appStore', {
   set: function (key, value) { ipcRenderer.send('store:set', key, value); },
 });
 
+contextBridge.exposeInMainWorld('appVisibility', {
+  onChange(listener) {
+    if (typeof listener !== 'function') return () => {};
+    const handler = (_event, visible) => listener(visible);
+    ipcRenderer.on('app:visibility', handler);
+    // Replay the current value on startup/reload, even if the change predated us.
+    listener(ipcRenderer.sendSync('app:visibility'));
+    return () => ipcRenderer.removeListener('app:visibility', handler);
+  },
+});
+
 contextBridge.exposeInMainWorld('hyprland', {
   getState: function () { return ipcRenderer.sendSync('hyprland:state'); },
   onState: function (listener) {

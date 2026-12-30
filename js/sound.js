@@ -18,6 +18,9 @@
 
   var MAX_ACTIVE_THUNDER = 3;
   var MOD_INTERVAL_MS = 250;
+  // Allow the slowest mute ramp (80 ms time constant) to decay before
+  // freezing the audio clock. A new demand cancels this one-shot timer.
+  var SUSPEND_DELAY_MS = 800;
 
   function clamp(value, min, max) {
     return Math.min(max, Math.max(min, value));
@@ -458,20 +461,21 @@
       workspaceId: null,
       workspaceName: null,
     };
-    var weatherState = {};
-    var mix = computeAudioMix(weatherState);
+    var mix = computeAudioMix({});
 
     var ctx = null;
     var graph = null;
     var buffers = null;
     var modTimer = null;
+    var suspendTimer = null;
+    var transition = null;
     var modPhase = 0;
     var destroyed = false;
     var unavailable = !AudioCtxCtor;
     var gestureAttached = false;
     var listeners = new Set();
     var pendingThunderTimers = new Set();
-    var activeThunderCount = 0;
+    var activeThunder = new Set();
 
     function persistPrefs() {
       storage.set(STORE_KEY, {
@@ -490,9 +494,14 @@
       });
     }
 
+    function wantsAudio() {
+      return !destroyed && !unavailable && effective().finalGain > 0.0001 &&
+        (mix.active || pendingThunderTimers.size > 0);
+    }
+
     function getState() {
       var eff = effective();
-      var needsGesture = Boolean(ctx && ctx.state === 'suspended');
+      var needsGesture = Boolean(ctx && ctx.state === 'suspended' && wantsAudio());
       return {
         prefs: { ...prefs },
         volume: prefs.volume,
@@ -503,11 +512,13 @@
         userGain: eff.userGain,
         workspaceGain: eff.workspaceGain,
         finalGain: eff.finalGain,
-        audible: Boolean(mix.active && eff.finalGain > 0.0001 && !needsGesture && !unavailable),
+        audible: Boolean(ctx && ctx.state === 'running' && wantsAudio()),
         activeLayers: mix.layers.slice(),
         mix: { ...mix, layers: mix.layers.slice() },
         needsGesture: needsGesture,
-        contextState: ctx ? ctx.state : (unavailable ? 'unavailable' : 'idle'),
+        contextState: ctx ? ctx.state : (destroyed ? 'closed' : unavailable ? 'unavailable' : 'idle'),
+        suspendPending: suspendTimer !== null || transition?.method === 'suspend',
+        pendingThunder: pendingThunderTimers.size,
         available: !unavailable,
       };
     }
@@ -527,28 +538,12 @@
     }
 
     function onUserGesture() {
-      if (!ctx || ctx.state !== 'suspended') {
+      if (!ctx || ctx.state !== 'suspended' || !wantsAudio()) {
         detachGestureListener();
         return;
       }
-      try {
-        var res = ctx.resume();
-        if (res && typeof res.then === 'function') {
-          res.then(function () {
-            detachGestureListener();
-            applyMixAndGains();
-            syncModTimer();
-            emit();
-          }, function () {});
-        } else {
-          detachGestureListener();
-          applyMixAndGains();
-          syncModTimer();
-          emit();
-        }
-      } catch (err) {
-        // Ignore gesture resume failures.
-      }
+      // Browsers can leave the first resume promise pending until a gesture.
+      if (transition?.method !== 'suspend') changeContext('resume');
     }
 
     function attachGestureListener() {
@@ -737,10 +732,7 @@
 
     function ensureContext() {
       if (destroyed || unavailable) return false;
-      if (ctx) {
-        if (ctx.state === 'suspended') attachGestureListener();
-        return true;
-      }
+      if (ctx) return true;
       try {
         ctx = new AudioCtxCtor();
         var sr = ctx.sampleRate || 44100;
@@ -752,23 +744,81 @@
           thunderIR: fillAudioBuffer(ctx, generateThunderIR(sr, 3.0, 701)),
         };
         graph = buildGraph();
-        if (typeof ctx.addEventListener === 'function') {
-          ctx.addEventListener('statechange', function () {
-            if (ctx && ctx.state === 'running') detachGestureListener();
-            emit();
-          });
-        }
-        if (ctx.state === 'suspended') {
-          attachGestureListener();
-        }
+        ctx.addEventListener?.('statechange', onContextStateChange);
         return true;
       } catch (err) {
         unavailable = true;
-        ctx = null;
+        closeContext();
         graph = null;
         buffers = null;
         return false;
       }
+    }
+
+    function closeContext() {
+      if (!ctx) return;
+      ctx.removeEventListener?.('statechange', onContextStateChange);
+      if (ctx.state !== 'closed' && typeof ctx.close === 'function') {
+        try { Promise.resolve(ctx.close()).catch(function () {}); } catch (err) { /* already closed */ }
+      }
+      ctx = null;
+    }
+
+    function cancelSuspend() {
+      if (suspendTimer !== null) clearTimeoutFn(suspendTimer);
+      suspendTimer = null;
+    }
+
+    function changeContext(method) {
+      var request = { method: method };
+      transition = request;
+      function settled() {
+        if (destroyed || transition !== request) return;
+        transition = null;
+        // Re-read demand after each asynchronous operation. An opposite
+        // request may have arrived in flight. Never spin on a rejected call.
+        syncContext(method);
+        emit();
+      }
+      try { Promise.resolve(ctx[method]()).then(settled, settled); }
+      catch (err) { settled(); }
+    }
+
+    function syncContext(lastAttempt) {
+      if (destroyed || !ctx) return;
+      if (ctx.state === 'closed') { destroy(); return; }
+      var wanted = wantsAudio();
+      if (wanted || ctx.state !== 'running') cancelSuspend();
+      if (wanted && ctx.state === 'suspended') {
+        attachGestureListener();
+        if (!transition && lastAttempt !== 'resume') changeContext('resume');
+      } else {
+        detachGestureListener();
+      }
+      if (!wanted && ctx.state === 'running' && !transition && lastAttempt !== 'suspend' &&
+          suspendTimer === null && typeof ctx.suspend === 'function') {
+        suspendTimer = setTimeoutFn(function () {
+          suspendTimer = null;
+          if (!ctx || ctx.state !== 'running' || wantsAudio()) return;
+          activeThunder.forEach(function (cleanup) { cleanup(); });
+          changeContext('suspend');
+        }, SUSPEND_DELAY_MS);
+      }
+      syncModTimer();
+    }
+
+    function onContextStateChange() {
+      if (destroyed) return;
+      syncContext();
+      emit();
+    }
+
+    function syncAudio() {
+      if (!mix.layers.includes('Thunder') || effective().finalGain <= 0.0001) clearPendingThunder();
+      if (wantsAudio()) ensureContext();
+      if (ctx && ctx.state !== 'closed') applyMixAndGains();
+      syncContext();
+      emit();
     }
 
     function applyMixAndGains() {
@@ -776,6 +826,8 @@
       var now = ctx.currentTime || 0;
       var eff = effective();
 
+      // Also fade any remaining thunder tail when the last layer disappears.
+      setParam(graph.weatherBus.gain, mix.active ? 1 : 0, now, 0.08);
       setParam(graph.userGainNode.gain, eff.userGain, now, 0.045);
       setParam(graph.workspaceGainNode.gain, eff.workspaceGain, now, 0.08);
 
@@ -837,7 +889,7 @@
     function modulationTick() {
       if (destroyed || !ctx || !graph) return;
       var eff = effective();
-      if (!mix.active || eff.finalGain <= 0.0001) {
+      if (ctx.state !== 'running' || !mix.active || eff.finalGain <= 0.0001) {
         stopModTimer();
         return;
       }
@@ -891,7 +943,7 @@
 
     function syncModTimer() {
       var eff = effective();
-      var shouldRun = !destroyed && Boolean(ctx && graph) && mix.active && eff.finalGain > 0.0001;
+      var shouldRun = !destroyed && ctx?.state === 'running' && graph && mix.active && eff.finalGain > 0.0001;
       if (shouldRun && modTimer === null) {
         modTimer = setIntervalFn(modulationTick, MOD_INTERVAL_MS);
       } else if (!shouldRun && modTimer !== null) {
@@ -907,11 +959,10 @@
     }
 
     function playThunderNow(params) {
-      if (destroyed || !ctx || !graph || activeThunderCount >= MAX_ACTIVE_THUNDER) return;
+      if (destroyed || ctx?.state !== 'running' || !graph || activeThunder.size >= MAX_ACTIVE_THUNDER) return;
       var eff = effective();
       if (eff.finalGain <= 0.0001) return;
 
-      activeThunderCount += 1;
       var now = ctx.currentTime || 0;
       var dur = params.duration;
       var outNodes = [];
@@ -934,13 +985,15 @@
 
       var cleanupTimer = null;
       function cleanup() {
+        if (!activeThunder.delete(cleanup)) return;
+        if (rumble) rumble.onended = null;
         if (cleanupTimer !== null) {
           clearTimeoutFn(cleanupTimer);
           cleanupTimer = null;
         }
         outNodes.forEach(safeDisconnect);
-        activeThunderCount = Math.max(0, activeThunderCount - 1);
       }
+      activeThunder.add(cleanup);
       cleanupTimer = setTimeoutFn(cleanup, Math.ceil((dur + 0.6) * 1000));
 
       // 1. Sub shockwave punch for close strikes
@@ -1044,29 +1097,16 @@
     }
 
     function setWeather(state) {
-      weatherState = state && typeof state === 'object' ? { ...state } : {};
-      var nextMix = computeAudioMix(weatherState);
-      var hadLightning = mix.layers.indexOf('Thunder') !== -1;
-      mix = nextMix;
-      var hasLightning = finite(weatherState.lightning, 0) > 0.001;
-      if (hadLightning && !hasLightning) {
-        clearPendingThunder();
-      }
-      if (mix.active) {
-        ensureContext();
-      }
-      applyMixAndGains();
-      syncModTimer();
-      emit();
+      if (destroyed) return;
+      mix = computeAudioMix(state);
+      syncAudio();
     }
 
     function triggerThunder(event) {
-      if (destroyed || !mix.active || finite(weatherState.lightning, 0) <= 0.001) return false;
-      if (!ensureContext()) return false;
+      if (!wantsAudio() || !mix.layers.includes('Thunder') || !ctx) return false;
       var params = computeThunderParams(event, random);
       var timer = setTimeoutFn(function () {
-        pendingThunderTimers.delete(timer);
-        if (destroyed || !mix.active || finite(weatherState.lightning, 0) <= 0.001) return;
+        if (!pendingThunderTimers.delete(timer)) return;
         playThunderNow(params);
       }, Math.round(params.delay * 1000));
       pendingThunderTimers.add(timer);
@@ -1074,23 +1114,19 @@
     }
 
     function setVolume(volume) {
+      if (destroyed) return;
       var nextVol = clamp(finite(volume, prefs.volume), 0, 1);
       prefs.volume = nextVol;
       if (nextVol > 0 && prefs.muted) prefs.muted = false;
       persistPrefs();
-      ensureContext();
-      applyMixAndGains();
-      syncModTimer();
-      emit();
+      syncAudio();
     }
 
     function setMuted(muted) {
+      if (destroyed) return;
       prefs.muted = Boolean(muted);
       persistPrefs();
-      ensureContext();
-      applyMixAndGains();
-      syncModTimer();
-      emit();
+      syncAudio();
     }
 
     function toggleMute() {
@@ -1098,14 +1134,14 @@
     }
 
     function setMuteOnOtherWorkspaces(enabled) {
+      if (destroyed) return;
       prefs.muteOnOtherWorkspaces = Boolean(enabled);
       persistPrefs();
-      applyMixAndGains();
-      syncModTimer();
-      emit();
+      syncAudio();
     }
 
     function setWorkspaceState(next) {
+      if (destroyed) return;
       var src = next && typeof next === 'object' ? next : {};
       workspace = {
         available: Boolean(src.available),
@@ -1113,22 +1149,24 @@
         workspaceId: src.workspaceId != null ? src.workspaceId : null,
         workspaceName: src.workspaceName != null ? src.workspaceName : null,
       };
-      applyMixAndGains();
-      syncModTimer();
-      emit();
+      syncAudio();
     }
 
     function subscribe(listener) {
-      if (typeof listener !== 'function') return function () {};
+      if (destroyed || typeof listener !== 'function') return function () {};
       listeners.add(listener);
       listener(getState());
       return function () { listeners.delete(listener); };
     }
 
     function destroy() {
+      if (destroyed) return;
       destroyed = true;
+      transition = null;
+      cancelSuspend();
       stopModTimer();
       clearPendingThunder();
+      activeThunder.forEach(function (cleanup) { cleanup(); });
       detachGestureListener();
       if (graph) {
         [graph.rainWashSrc, graph.rainBodySrc, graph.rainPatterSrc, graph.windSrc, graph.snowSrc].forEach(function (src) {
@@ -1140,10 +1178,7 @@
         });
         graph = null;
       }
-      if (ctx && typeof ctx.close === 'function') {
-        try { ctx.close(); } catch (err) { /* ignore */ }
-      }
-      ctx = null;
+      closeContext();
       buffers = null;
       listeners.clear();
     }
@@ -1182,5 +1217,8 @@
   if (root && typeof root.document !== 'undefined') {
     var instance = createSoundEngine();
     root.WeatherSound = Object.assign(instance, api);
+    root.addEventListener('pagehide', function (event) {
+      if (!event.persisted) instance.destroy();
+    });
   }
 }(typeof window !== 'undefined' ? window : globalThis));

@@ -205,18 +205,21 @@ function createHyprlandMonitor(options = {}) {
   }
 
   async function refresh() {
-    if (stopped) return { ...state };
+    if (stopped || (started && !eventSocket)) return { ...state };
     if (refreshing) {
       queuedRefresh = true;
       return { ...state };
     }
     refreshing = true;
+    const stream = eventSocket;
     try {
       const [clients, monitors] = await Promise.all([
         query('j/clients'),
         query('j/monitors'),
       ]);
-      if (stopped) return { ...state };
+      // The event stream can disconnect while a command socket is still open.
+      // Never undo the fail-open state with a reply from an old connection.
+      if (stopped || stream !== eventSocket) return { ...state };
       const vis = computeWorkspaceVisibility(clients, monitors, { pid, className });
       updateState({
         available: true,
@@ -225,7 +228,7 @@ function createHyprlandMonitor(options = {}) {
         workspaceName: vis.workspaceName,
       });
     } catch (err) {
-      if (!stopped) {
+      if (!stopped && stream === eventSocket) {
         // Fail-open on transient IPC error so audio is never stuck muted.
         updateState({
           available: state.available,
@@ -300,6 +303,9 @@ function createHyprlandMonitor(options = {}) {
     sock.on('close', () => {
       if (eventSocket === sock) eventSocket = null;
       if (stopped) return;
+      clearTimeout(debounceTimer);
+      debounceTimer = null;
+      queuedRefresh = false;
       updateState({
         available: state.available,
         visible: true,

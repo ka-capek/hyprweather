@@ -117,6 +117,8 @@ test('Unix domain socket emulation tracks workspace switches, moves, and ignores
   ];
   let queryCount = 0;
   let eventClient = null;
+  let holdMonitors = false;
+  let replyToMonitors = null;
 
   const server1 = net.createServer((sock) => {
     sock.setEncoding('utf8');
@@ -124,8 +126,11 @@ test('Unix domain socket emulation tracks workspace switches, moves, and ignores
       queryCount += 1;
       const cmd = raw.trim();
       if (cmd === 'j/clients') sock.end(JSON.stringify(clients));
-      else if (cmd === 'j/monitors') sock.end(JSON.stringify(monitors));
-      else sock.end('[]');
+      else if (cmd === 'j/monitors') {
+        const reply = () => sock.end(JSON.stringify(monitors));
+        if (holdMonitors) replyToMonitors = reply;
+        else reply();
+      } else sock.end('[]');
     });
   });
 
@@ -153,7 +158,9 @@ test('Unix domain socket emulation tracks workspace switches, moves, and ignores
   t.after(() => monitor.stop());
 
   monitor.start();
-  await waitFor(() => eventClient !== null && queryCount >= 2);
+  // Receiving both commands does not mean the client has parsed both replies.
+  await waitFor(() => eventClient !== null && changes.length > 0);
+  assert.equal(queryCount, 2);
   assert.equal(monitor.getState().visible, true);
   assert.equal(monitor.getState().workspaceId, 1);
 
@@ -179,6 +186,16 @@ test('Unix domain socket emulation tracks workspace switches, moves, and ignores
   clients = [{ pid: 7777, monitor: 0, mapped: true, hidden: false, workspace: { id: 3, name: '3' } }];
   eventClient.write('movewindowv2>>0x1,3,3\n');
   await waitFor(() => monitor.getState().visible === false && monitor.getState().workspaceId === 3);
+
+  // Losing the event stream fails open, even if a stale query finishes later.
+  holdMonitors = true;
+  const pending = monitor.refresh();
+  await waitFor(() => replyToMonitors !== null);
+  eventClient.destroy();
+  await waitFor(() => monitor.getState().visible);
+  replyToMonitors();
+  await pending;
+  assert.equal(monitor.getState().visible, true);
 
   monitor.stop();
 });

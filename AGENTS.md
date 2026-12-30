@@ -2,13 +2,15 @@
 
 Tento dokument je dlouhodobým kontextem pro vývoj aplikace. Zachovává rozhodnutí uživatele i pořadí práce. Pozdější explicitní pokyny uživatele mají přednost. Aktualizuj jej při schválených změnách směru; neoznačuj návrhy jako hotové nebo schválené funkce.
 
-## Aktuální stav a bezprostřední úkol
+## Aktuální stav
 
-- **Etapa 6 rozpracovaná: aplikace běží na živých datech z Open-Meteo.** Uživatel si vyžádal skok na reálná data před Etapami 3–5 (desktopový stack, animace, zvuk); ty zůstávají neudělané.
-- Spuštění: `./run.sh`. Laboratoře `./run.sh shapes` / `styles` / `inapp`, v okně klávesy 1–4.
-- Hotovo v datové vrstvě (`js/weather.js`): poloha podle IP, předpověď, převod WMO kódů na stav a ikony, patnáctiminutové srážky s náhradou hodinovými, cache na disku, obnova po 10 minutách, opakování po minutě při chybě, offline zobrazení posledních dat s údajem o stáří.
-- **Zbývá z Etapy 6:** ruční vyhledání města a návrat na `Current location`. Datová vrstva to už umí (`Weather.search`, `Weather.setPlace`), chybí nenápadné UI.
-- Vzhled je odsouhlasený: tvar sloupce `hatched-uniform`, kódování `bands`, škála po třetinách, živý čas na ose.
+- Hlavní aplikace běží v Electronu přes `app://local`. Má živou předpověď Open-Meteo, animovanou oblohu, kontaktní efekty deště a sněhu, Web Audio a volitelnou integraci s Hyprlandem. Níže zůstává původní plán etap i historie rozhodnutí.
+- Výběr města je hotový. Kliknutí na název otevře vyhledávání, ruční volba se uloží a `Use current location` vrátí odhad podle IP. Popisky používají časové pásmo města. Data se obnovují po 10 minutách, při chybě po minutě. Offline se ukáže stáří poslední uložené předpovědi.
+- Zachovej schválenou kompozici bez slovního shrnutí, nadpisů panelů a trvalé diagnostiky. Srážkový graf má 12 hodin, tvar `hatched-uniform`, kódování `bands`, škálu po třetinách a místní čas na ose.
+- Vykreslování se řídí viditelností dokumentu, okna a workspace. Iframe dostává zprávu `{ type: 'hyprweather:visibility', visible: boolean }` také při načtení a při `atmosphere-ready`. Kontaktní efekty nemají za sucha ani při skrytí aktivní animační smyčku.
+- Ztráta fokusu zvuk neovlivní. `Mute on other workspaces` je ve výchozím stavu vypnuté a ruční ztlumení zůstává nezávislé. Při ztlumení nebo bez aktivních vrstev a čekajícího hromu se Web Audio po doznění pozastaví.
+- Spusť `./run.sh`. Laboratoře otevřeš přes `./run.sh shapes`, `styles` nebo `inapp`, ve vývoji také klávesami 1–4. Pro diagnostiku spusť `./run.sh '--page=index.html?perf'` a v konzoli F12 zavolej `window.hyprweatherPerf()`.
+- Skutečnou plynulost, HDR, poslech a přepínání workspace je třeba ověřit na cílovém desktopu. Automatické testy nedokládají FPS na uživatelově GPU.
 
 ## Rozhodnutí a nálezy k živým datům
 
@@ -296,7 +298,7 @@ Tyto zdroje jsou výchozí vodítka z dosavadní konverzace, nikoli potvrzení, 
 - Rozlišuj hotové části, mock data, vývojové nástroje a zamýšlené funkce.
 - Úspěchem první etapy je kvalitní prohlédnutelný návrh, podle kterého uživatel rozhodne, co upravit.
 
-## Nejnovější směr a revize (2026-09-16)
+## Historický stav před integrací (2026-09-16)
 
 - Uživatel chce směřovat animace do hlavní aplikace s reálnými daty; poslední úkol je ještě průchod současným kódem a oprava chyb. Samotné napojení pozadí do hlavní aplikace zatím není dokončené.
 - Požadované varianty: slabý déšť, běžný déšť, liják bez blesků a s blesky; každá ve dne i v noci. Mapování zahrnuje 28 Open-Meteo WMO kódů.

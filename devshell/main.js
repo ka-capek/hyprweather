@@ -1,11 +1,5 @@
 /*
- * Vývojový Electron obal pro Etapu 1.
- *
- * Účel: ukázat prototyp jako samostatné okno v přesné cílové velikosti,
- * bez adresního řádku, záložek, menu a rámečku.
- *
- * NENÍ to rozhodnutí o technologii aplikace. Výběr desktopového obalu
- * a rendereru patří do Etapy 3, až bude vzhled schválený.
+ * Electron obal pro vývoj i instalovanou aplikaci.
  *
  * Stránku vybírá --page=<cesta relativně ke kořeni projektu>.
  *
@@ -98,9 +92,14 @@ ipcMain.on('store:set', (event, key, value) => {
 
 let hyprState = { available: false, visible: true, workspaceId: null, workspaceName: null };
 let hyprMonitor = null;
+let renderVisible = true;
 
 ipcMain.on('hyprland:state', (event) => {
   event.returnValue = hyprState;
+});
+
+ipcMain.on('app:visibility', (event) => {
+  event.returnValue = renderVisible;
 });
 
 function stopHyprland() {
@@ -151,29 +150,52 @@ function createWindow() {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
+      // Keep weather and audio timers independent of visual suspension.
       backgroundThrottling: false,
     },
   });
 
-  win.loadURL(pageURL(startPage) + (startQuery ? '?' + startQuery : ''));
-
+  // Offscreen captures intentionally render in a hidden window.
   if (!captureArg) {
+    function syncVisibility() {
+      if (win.isDestroyed()) return;
+      const visible = win.isVisible() && !win.isMinimized() && hyprState.visible;
+      if (renderVisible === visible) return;
+      renderVisible = visible;
+      win.webContents.send('app:visibility', visible);
+    }
+
+    // Track workspace visibility regardless of audio preferences. Audio only
+    // consumes the raw workspace state, never the window's visibility or focus.
     stopHyprland();
     hyprMonitor = createHyprlandMonitor({
       pid: process.pid,
       onChange(next) {
         hyprState = next;
         if (!win.isDestroyed()) win.webContents.send('hyprland:state', next);
+        syncVisibility();
       },
     });
     hyprState = hyprMonitor.getState();
+    for (const event of ['hide', 'show', 'minimize', 'restore']) {
+      win.on(event, syncVisibility);
+    }
+    syncVisibility();
     hyprMonitor.start();
-    win.once('show', () => hyprMonitor && hyprMonitor.refresh());
+    const refresh = () => hyprMonitor?.refresh();
+    win.on('show', refresh);
+    win.on('restore', refresh);
+    let startupTimer;
     win.webContents.once('did-finish-load', () => {
-      setTimeout(() => hyprMonitor && hyprMonitor.refresh(), 400);
+      startupTimer = setTimeout(refresh, 400);
     });
-    win.on('closed', stopHyprland);
+    win.on('closed', () => {
+      clearTimeout(startupTimer);
+      stopHyprland();
+    });
   }
+
+  win.loadURL(pageURL(startPage) + (startQuery ? '?' + startQuery : ''));
 
   win.webContents.on('before-input-event', (event, input) => {
     if (input.type !== 'keyDown') return;

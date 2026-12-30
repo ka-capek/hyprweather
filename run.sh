@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Spustí prototyp jako čisté okno — žádný prohlížeč, žádný rám, žádné menu.
+# Spustí HyprWeather v samostatném okně.
 #
 #   ./run.sh                      aplikace, okno 1316 × 1396
 #   ./run.sh shapes               galerie tvarů sloupce
@@ -8,18 +8,22 @@
 #   ./run.sh --capture=out.png    vykreslí mimo obrazovku, uloží PNG a skončí
 #
 # V běžícím okně se stránky přepínají klávesami 1 / 2 / 3 / 4.
-set -e
-cd "$(dirname "$0")"
+set -euo pipefail
+cd -- "$(dirname -- "$0")"
 
-ELECTRON="${ELECTRON:-$(command -v electron43 || command -v electron39 || command -v electron)}"
-if [ -z "$ELECTRON" ]; then
-  echo "Electron nenalezen. Nainstaluj:  sudo pacman -S electron43" >&2
+if [[ -z "${ELECTRON:-}" ]]; then
+  for candidate in electron43 electron39 electron "$PWD/node_modules/.bin/electron"; do
+    if command -v "$candidate" >/dev/null; then ELECTRON="$candidate"; break; fi
+  done
+fi
+if [[ -z "${ELECTRON:-}" ]] || ! command -v "$ELECTRON" >/dev/null; then
+  echo "Electron nenalezen. Spusť npm ci nebo nainstaluj systémový Electron." >&2
   exit 1
 fi
 
 # Zkratky názvů stránek
 case "${1:-}" in
-  app|"")      PAGE="index.html" ;;
+  app)         PAGE="index.html";              shift ;;
   shapes|bars) PAGE="lab/bar-shapes.html";   shift ;;
   styles)      PAGE="lab/precip-styles.html"; shift ;;
   inapp)       PAGE="lab/shapes-in-app.html";  shift ;;
@@ -34,13 +38,15 @@ done
 PAGE_ARG=()
 [ -n "$PAGE" ] && PAGE_ARG=(--page="$PAGE")
 
-if ! command -v npm >/dev/null; then
+if ! command -v node >/dev/null || ! command -v npm >/dev/null; then
   echo "Node.js a npm jsou potřeba pro sestavení animovaného pozadí." >&2
   exit 1
 fi
 (
   cd WeatherAnimationLab
-  if [ ! -d node_modules/vite ]; then npm ci --legacy-peer-deps --no-audit --no-fund; fi
+  if [[ ! -x node_modules/.bin/vite || package-lock.json -nt node_modules/.package-lock.json ]]; then
+    npm ci --legacy-peer-deps --no-audit --no-fund
+  fi
   npm run build
 )
 

@@ -1,1 +1,7 @@
 __pycache__/
+/node_modules/
+/release/
+preview-*.png
+*.log
+/WeatherAnimationLab/node_modules/
+/WeatherAnimationLab/dist/

@@ -97,6 +97,10 @@ function createFakeAudioContext() {
       if (!this.listeners.has(name)) this.listeners.set(name, []);
       this.listeners.get(name).push(fn);
     }
+    removeEventListener(name, fn) {
+      this.listeners.set(name, this.listeners.get(name).filter((listener) => listener !== fn));
+    }
+    suspend() { this.state = 'suspended'; return Promise.resolve(); }
     resume() { this.state = 'running'; return Promise.resolve(); }
     close() { this.state = 'closed'; return Promise.resolve(); }
     createBuffer(channels, length, sampleRate) {
@@ -315,11 +319,13 @@ test('runtime engine persists prefs, separates workspace mute, cancels thunder t
 
   // Leaving storm clears pending thunder timer immediately.
   engine.setWeather({ rain: 0, wind: 5, lightning: 0 });
-  assert.equal(scheduled.size, 0);
+  assert.equal(engine.getState().pendingThunder, 0);
+  assert.equal(scheduled.size, 1, 'only the fade-out timer remains');
   assert.equal(engine.getState().audible, false);
 
   // Return to rain, test workspace mute separation and persistence.
   engine.setWeather({ rain: 0.7, wind: 25 });
+  assert.equal(scheduled.size, 0, 'returning rain cancels suspension');
   engine.setMuteOnOtherWorkspaces(true);
   engine.setWorkspaceState({ available: true, visible: false, workspaceId: 1, workspaceName: '1' });
   assert.equal(engine.getState().workspaceMuted, true);
@@ -364,4 +370,167 @@ test('runtime engine persists prefs, separates workspace mute, cancels thunder t
   assert.equal(degraded.getState().available, false);
   assert.equal(degraded.triggerThunder({ x: 0.5 }), false);
   degraded.destroy();
+});
+
+function audioHarness(t) {
+  const { FakeAudioContext } = createFakeAudioContext();
+  const timers = new Map(), intervals = new Set();
+  let nextId = 0;
+  const engine = createSoundEngine({
+    AudioContext: FakeAudioContext, store: createMemoryStore(), random: mulberry32(7),
+    setTimeout(fn, ms) { const id = nextId++; timers.set(id, { fn, ms }); return id; },
+    clearTimeout(id) { timers.delete(id); },
+    setInterval() { const id = nextId++; intervals.add(id); return id; },
+    clearInterval(id) { intervals.delete(id); },
+  });
+  t.after(() => engine.destroy());
+  function fireNext() {
+    assert.ok(timers.size > 0, 'expected a timeout');
+    const [id, timer] = [...timers].sort((a, b) => a[1].ms - b[1].ms)[0];
+    timers.delete(id);
+    timer.fn();
+  }
+  return { engine, timers, intervals, fireNext, context: () => FakeAudioContext.lastInstance };
+}
+
+test('silent startup stays idle and weather, volume, manual and workspace mute share one fade timer', async (t) => {
+  const { engine, timers, intervals, fireNext, context } = audioHarness(t);
+  engine.setWeather({ wind: 5 });
+  engine.setMuted(true);
+  engine.setWeather({ rain: 1 });
+  assert.equal(context(), undefined, 'muted startup should not allocate noise buffers');
+  engine.setMuted(false);
+  const ctx = context();
+  assert.equal(ctx.state, 'running');
+  assert.equal(intervals.size, 1);
+  engine.setWorkspaceState({ available: true, visible: false });
+  assert.equal(timers.size, 0, 'other workspaces keep playing by default');
+  engine.setMuteOnOtherWorkspaces(true);
+  assert.equal(intervals.size, 0);
+  assert.equal(engine.getState().suspendPending, true);
+  assert.equal(ctx.state, 'running', 'fade the workspace gain before stopping Web Audio');
+  engine.setMuted(true);
+  assert.equal(timers.size, 1);
+  fireNext();
+  await Promise.resolve();
+  assert.equal(ctx.state, 'suspended');
+  assert.equal(engine.getState().needsGesture, false);
+  assert.equal(timers.size, 0);
+  engine.setWorkspaceState({ available: true, visible: true });
+  assert.equal(ctx.state, 'suspended', 'workspace return respects manual mute');
+  engine.setMuted(false);
+  await Promise.resolve();
+  assert.equal(ctx.state, 'running');
+  assert.equal(intervals.size, 1);
+  engine.setVolume(0);
+  fireNext();
+  await Promise.resolve();
+  assert.equal(ctx.state, 'suspended');
+  engine.setVolume(0.7);
+  await Promise.resolve();
+  assert.equal(ctx.state, 'running');
+  engine.setWeather({});
+  fireNext();
+  await Promise.resolve();
+  assert.equal(ctx.state, 'suspended');
+  assert.equal(engine.getState().needsGesture, false);
+  assert.equal(intervals.size, 0);
+  assert.equal(timers.size, 0);
+  engine.setWeather({ wind: 40 });
+  await Promise.resolve();
+  assert.equal(context(), ctx);
+  assert.equal(ctx.state, 'running');
+  assert.equal(intervals.size, 1);
+});
+
+test('in-flight suspend and resume follow the latest mute and weather state', async (t) => {
+  const { engine, timers, intervals, fireNext, context } = audioHarness(t);
+  engine.setWeather({ wind: 40 });
+  const ctx = context();
+  const suspend = Promise.withResolvers(), resume = Promise.withResolvers();
+  let suspendCalls = 0, resumeCalls = 0;
+  ctx.suspend = () => { suspendCalls++; return suspend.promise; };
+  ctx.resume = () => { resumeCalls++; return resume.promise; };
+  engine.setMuted(true);
+  engine.setMuted(false);
+  assert.equal(timers.size, 0, 'a brief mute never suspends the context');
+  engine.setMuted(true);
+  fireNext();
+  engine.setMuted(false);
+  engine.setWeather({ rain: 1 });
+  assert.equal(suspendCalls, 1);
+  ctx.state = 'suspended';
+  suspend.resolve();
+  await Promise.resolve();
+  assert.equal(resumeCalls, 1);
+  assert.equal(intervals.size, 0);
+  engine.setWeather({});
+  engine.setWeather({ wind: 25 });
+  engine.setWeather({});
+  assert.equal(resumeCalls, 1);
+  ctx.state = 'running';
+  resume.resolve();
+  await Promise.resolve();
+  assert.equal(intervals.size, 0);
+  assert.equal(timers.size, 1, 'silence during resume still suspends after the ramp');
+  delete ctx.suspend;
+  fireNext();
+  await Promise.resolve();
+  assert.equal(ctx.state, 'suspended');
+  assert.equal(timers.size, 0);
+});
+
+test('rejected resume can be retried and close ignores late promises and cancels all timers', async (t) => {
+  const { engine, timers, intervals, fireNext, context } = audioHarness(t);
+  engine.setWeather({ rain: 1 });
+  const ctx = context();
+  engine.setMuted(true);
+  fireNext();
+  await Promise.resolve();
+  ctx.resume = () => Promise.reject(new Error('autoplay blocked'));
+  engine.setMuted(false);
+  await Promise.resolve();
+  assert.equal(engine.getState().needsGesture, true);
+  assert.equal(intervals.size, 0);
+  delete ctx.resume;
+  engine.setWeather({ wind: 40 });
+  await Promise.resolve();
+  assert.equal(ctx.state, 'running');
+  const pending = Promise.withResolvers();
+  ctx.suspend = () => pending.promise;
+  ctx.close = () => { ctx.state = 'closed'; return Promise.reject(new Error('already closed')); };
+  engine.setMuted(true);
+  fireNext();
+  engine.setMuted(false);
+  engine.destroy();
+  pending.reject(new Error('closed during suspension'));
+  await Promise.resolve();
+  engine.setWeather({ rain: 1 });
+  assert.equal(engine.getState().contextState, 'closed');
+  assert.equal(engine.getState().audible, false);
+  assert.equal(ctx.listeners.get('statechange').length, 0);
+  assert.equal(timers.size + intervals.size, 0);
+});
+
+test('muting storms cancels pending thunder and disposal releases active thunder cleanup timers', async (t) => {
+  const { engine, timers, intervals, fireNext, context } = audioHarness(t);
+  engine.setWeather({ rain: 1, lightning: 1 });
+  assert.ok(engine.triggerThunder({}));
+  engine.setMuted(true);
+  assert.equal(engine.getState().pendingThunder, 0);
+  assert.equal(engine.triggerThunder({}), false);
+  fireNext();
+  await Promise.resolve();
+  assert.equal(context().state, 'suspended');
+  engine.setMuted(false);
+  await Promise.resolve();
+  assert.ok(engine.triggerThunder({}));
+  fireNext();
+  assert.equal(timers.size, 1, 'active thunder has a fallback cleanup timer');
+  assert.ok(engine.triggerThunder({}));
+  assert.equal(timers.size, 2);
+  engine.destroy();
+  assert.equal(timers.size + intervals.size, 0);
+  assert.equal(context().state, 'closed');
+  assert.equal(context().sources.at(-1).onended, null);
 });

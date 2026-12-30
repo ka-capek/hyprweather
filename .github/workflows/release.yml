@@ -15,13 +15,20 @@ on:
 permissions:
   contents: write
 
+concurrency: release-${{ github.ref }}
+
 jobs:
   linux:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@v4
         with:
@@ -51,7 +58,7 @@ jobs:
         run: node --test tests/*.cjs
 
       - name: Tag odpovídá verzi v package.json
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         run: |
           tag="${GITHUB_REF_NAME#v}"
           pkg="$(node -p "require('./package.json').version")"
@@ -64,14 +71,32 @@ jobs:
       - name: Build
         run: npm run dist -- --publish never
 
+      # dist už sestavil oblohu a nainstaloval závislosti laboratoře.
+      - name: Testy oblohy
+        run: node --test WeatherAnimationLab/*.test.js
+
       - name: Kontrolní součty
         run: |
           cd release
-          sha256sum *.AppImage *.pacman | tee SHA256SUMS.txt
+          shopt -s nullglob
+          appimages=(*.AppImage)
+          packages=(*.pacman)
+          if (( ${#appimages[@]} == 0 || ${#packages[@]} == 0 )); then
+            echo "::error::V release/ chybí balíček *.AppImage nebo *.pacman." >&2
+            exit 1
+          fi
+          for file in "${appimages[@]}" "${packages[@]}"; do
+            if [[ ! -f "$file" || ! -s "$file" ]]; then
+              echo "::error::Neplatný nebo prázdný balíček $file." >&2
+              exit 1
+            fi
+          done
+          sha256sum -- "${appimages[@]}" "${packages[@]}" | tee SHA256SUMS.txt
 
       - uses: actions/upload-artifact@v4
         with:
           name: hyprweather-linux-x64
+          if-no-files-found: error
           path: |
             release/*.AppImage
             release/*.pacman
@@ -79,32 +104,51 @@ jobs:
           retention-days: 14
 
       - name: Vydání na GitHubu
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          # Vydání vzniká prázdné a soubory se přidávají zvlášť. Když `gh release
-          # create` nahrává soubory rovnou a jeden upload selže, smaže celé vydání
-          # — a upload stopadesátimegového AppImage občas skončí HTTP 500.
-          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 ||
-            gh release create "$GITHUB_REF_NAME" \
-              --title "Weather ${GITHUB_REF_NAME#v}" \
-              --generate-notes
+          cd release
+          shopt -s nullglob
+          sha256sum --check --strict SHA256SUMS.txt
 
-          status=0
-          for file in release/*.AppImage release/*.pacman release/SHA256SUMS.txt; do
-            uploaded=0
-            for try in 1 2 3; do
-              if gh release upload "$GITHUB_REF_NAME" "$file" --clobber; then
-                uploaded=1
-                break
+          retry() {
+            local attempt
+            for attempt in 1 2 3; do
+              if "$@"; then return 0; fi
+              if (( attempt < 3 )); then
+                echo "::warning::Pokus $attempt selhal, zkouším znovu." >&2
+                sleep $((attempt * 20))
               fi
-              echo "Upload $file selhal (pokus $try), zkouším znovu." >&2
-              sleep $((try * 20))
             done
-            if [ "$uploaded" != 1 ]; then
-              echo "::error::$file se nepodařilo nahrát"
-              status=1
+            return 1
+          }
+
+          # Po chybě nebo opakování běhu navážeme na původní vydání.
+          # Nový koncept zveřejníme až po úspěšném nahrání všech souborů.
+          ensure_release() {
+            # Chyba API neznamená, že vydání neexistuje. Seznam zahrnuje i koncepty.
+            local existing
+            existing="$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" |
+              jq -r --arg tag "$GITHUB_REF_NAME" '.[] | select(.tag_name == $tag) | .draft')" || return 1
+            if [[ -n "$existing" ]]; then
+              [[ "$existing" == true || "$existing" == false ]] || return 1
+              echo "$existing"
+              return 0
+            fi
+            gh release create "$GITHUB_REF_NAME" --draft --verify-tag \
+              --title "Weather ${GITHUB_REF_NAME#v}" --generate-notes >&2 || return 1
+            echo true
+          }
+
+          draft="$(retry ensure_release)"
+          for file in *.AppImage *.pacman SHA256SUMS.txt; do
+            if ! retry gh release upload "$GITHUB_REF_NAME" "$file" --clobber; then
+              echo "::error::$file se nepodařilo nahrát." >&2
+              exit 1
             fi
           done
-          exit $status
+          if [[ "$draft" == true ]]; then
+            retry gh release edit "$GITHUB_REF_NAME" --draft=false
+          fi
