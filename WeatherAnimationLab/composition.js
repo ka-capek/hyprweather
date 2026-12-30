@@ -11,7 +11,8 @@ export function framingSettings(mode) {
   return { fov, tilt: fov / 2 + 12 };
 }
 
-export function lightComposition(elevation, azimuth, night, blizzard, snow) {
+// The render loop passes its own `out`, so a frame creates no garbage.
+export function lightComposition(elevation, azimuth, night, blizzard, snow, out = { lightColor: [] }) {
   const progress = clamp((elevation + 14) / 49, 0, 1);
   // Stay off the central temperature column. A continuous arc, never random jumps.
   const side = Math.tanh(azimuth / 7);
@@ -19,12 +20,13 @@ export function lightComposition(elevation, azimuth, night, blizzard, snow) {
   const y = .72 + .09 * Math.sin(progress * Math.PI);
   const warmth = 1 - smooth(0, 18, elevation);
   const visibility = (1 - blizzard) * (1 - snow * .45);
-  return {
-    x, y, warmth,
-    sun: (1 - night) * smooth(-12, -3, elevation) * visibility,
-    moon: night * (1 - blizzard),
-    haze: mix(.14, .96, blizzard) * smooth(0, .2, snow),
-    extinction: mix(.009, .065, blizzard),
-    lightColor: [mix(.79, 1, warmth), mix(.86, .81, warmth), mix(.97, .61, warmth)],
-  };
+  out.x = x; out.y = y; out.warmth = warmth;
+  out.sun = (1 - night) * smooth(-12, -3, elevation) * visibility;
+  out.moon = night * (1 - blizzard);
+  out.haze = mix(.14, .96, blizzard) * smooth(0, .2, snow);
+  out.extinction = mix(.009, .065, blizzard);
+  out.lightColor[0] = mix(.79, 1, warmth);
+  out.lightColor[1] = mix(.86, .81, warmth);
+  out.lightColor[2] = mix(.97, .61, warmth);
+  return out;
 }

@@ -20,3 +20,11 @@ test('gusts stay smooth, finite and downwind across an hour', () => {
     assert.equal(Math.hypot(...Object.values(cloudVelocity(10, 0, phase))), 0);
   }
 });
+
+test('the render loop can reuse one velocity object', () => {
+  const velocity = {};
+  for (const time of [0, 17.3, 900]) {
+    assert.equal(cloudVelocity(time, 44, 1.2, velocity), velocity);
+    assert.deepEqual(velocity, cloudVelocity(time, 44, 1.2));
+  }
+});

@@ -43,3 +43,12 @@ test('switching from a left to a right light does not teleport through the middl
     previous = light;
   }
 });
+
+test('the render loop can reuse one light object without changing a value', () => {
+  const light = { lightColor: [] }, color = light.lightColor;
+  for (const [elevation, azimuth, night, blizzard, snow] of [[12, -12, 0, 0, 0], [-6, 14, .5, .2, .6], [-13, 14, 1, 0, 0]]) {
+    assert.equal(lightComposition(elevation, azimuth, night, blizzard, snow, light), light);
+    assert.deepEqual(light, lightComposition(elevation, azimuth, night, blizzard, snow));
+    assert.equal(light.lightColor, color);
+  }
+});

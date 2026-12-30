@@ -20,7 +20,7 @@ export class Precipitation {
     this.rainMesh=new THREE.Mesh(geometry,this.rainMaterial);
     this.snowMesh=new THREE.Mesh(geometry,this.snowMaterial);
     for(const mesh of [this.rainMesh,this.snowMesh]) { mesh.frustumCulled=false;this.scene.add(mesh); }
-
+    this.drift=0;
   }
   makeMaterial(kind) {
     return new THREE.ShaderMaterial({
@@ -95,22 +95,24 @@ export class Precipitation {
     for(const material of [this.rainMaterial,this.snowMaterial])material.uniforms.aspect.value=w/h;
   }
   render(time,rain,snow,wind,flash,light,fogColor,blizzard){
-    const dt = Math.max(0, time - (this.previousTime ?? time));
-    this.previousTime = time;
-    this.drift = (this.drift || 0) + dt*wind;
-    for(const [material,amount] of [[this.rainMaterial,rain],[this.snowMaterial,snow]]){
-      if(amount<=.001)continue;
-      const u=material.uniforms;
-      u.time.value=time;u.amount.value=amount;u.drift.value=this.drift;
-      u.slant.value=wind;u.flash.value=flash;
-      u.lightPosition.value.set(light.x,light.y);
-      u.lightColor.value.setRGB(...light.lightColor);
-      u.directLight.value=(light.sun+light.moon*.55)*(1-blizzard);
-      u.fogColor.value.copy(fogColor);u.extinction.value=light.extinction;
-    }
-    this.rainMesh.visible=rain>.001;this.snowMesh.visible=snow>.001;
+    // The wind keeps blowing while it is dry, so later streaks never jump.
+    this.drift+=Math.max(0,time-(this.previousTime??time))*wind;
+    this.previousTime=time;
+    const rainy=this.rainMesh.visible=rain>.001, snowy=this.snowMesh.visible=snow>.001;
+    if(!rainy&&!snowy)return;
+    if(rainy)this.updateMaterial(this.rainMaterial,rain,time,wind,flash,light,fogColor,blizzard);
+    if(snowy)this.updateMaterial(this.snowMaterial,snow,time,wind,flash,light,fogColor,blizzard);
     const clear=this.renderer.autoClear;this.renderer.autoClear=false;
-    if(rain+snow>.001)this.renderer.render(this.scene,this.camera);
+    this.renderer.render(this.scene,this.camera);
     this.renderer.autoClear=clear;
+  }
+  updateMaterial(material,amount,time,wind,flash,light,fogColor,blizzard){
+    const u=material.uniforms, color=light.lightColor;
+    u.time.value=time;u.amount.value=amount;u.drift.value=this.drift;
+    u.slant.value=wind;u.flash.value=flash;
+    u.lightPosition.value.set(light.x,light.y);
+    u.lightColor.value.setRGB(color[0],color[1],color[2]);
+    u.directLight.value=(light.sun+light.moon*.55)*(1-blizzard);
+    u.fogColor.value.copy(fogColor);u.extinction.value=light.extinction;
   }
 }

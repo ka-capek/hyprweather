@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { EffectComposer, RenderPass, EffectPass, ToneMappingEffect, ToneMappingMode, BloomEffect, Effect } from 'postprocessing';
-import { SkyMaterial, PrecomputedTexturesLoader, AerialPerspectiveEffect, AtmosphereParameters } from '@takram/three-atmosphere';
+import { SkyMaterial, PrecomputedTexturesLoader, AtmosphereParameters } from '@takram/three-atmosphere';
 import { CloudsEffect } from '@takram/three-clouds';
 import { STBNLoader, Geodetic, Ellipsoid } from '@takram/three-geospatial';
 import { weatherScene, WMO } from './weather-scene.js';
@@ -12,22 +12,30 @@ import { HDRLightning } from './hdr-lightning.js';
 import { lightningPulse } from './lightning-path.js';
 import { Precipitation } from './precipitation.js';
 import { createRandom, createCloudField, cloudVelocity } from './motion.js';
+import { createFrameLoop, messageChannel, readVisibility } from './lifecycle.js';
+import { approach, createCloudGate, createDrawGate, createChangeCheck } from './steady-state.js';
+import { createFrameStats } from './frame-stats.js';
 
 const $ = id => document.getElementById(id);
 const errors = [];
 const originalError = console.error.bind(console);
 const recordError = message => { errors.push(message); if(errors.length>100)errors.shift(); };
 console.error = (...args) => { recordError(args.map(String).join(' ')); originalError(...args); };
-window.addEventListener('error', e => recordError(e.message));
-window.addEventListener('unhandledrejection', e => recordError(String(e.reason)));
+// dispose() removes every window and document listener at once.
+const listeners = new AbortController(), listen = { signal: listeners.signal };
+window.addEventListener('error', e => recordError(e.message), listen);
+window.addEventListener('unhandledrejection', e => recordError(String(e.reason)), listen);
 const rad = THREE.MathUtils.degToRad;
 const params = new URLSearchParams(location.search);
 const embedded = params.has('embedded');
 if (embedded) document.body.classList.add('embedded');
+const channel = messageChannel(location);
+const post = message => { if (embedded) parent.postMessage(message, channel.target); };
 let liveModel = null, lastLiveMinute = -1, notifyRendered = false;
 let previewIndex = -1;
 const previewScenes = Object.keys(WMO).flatMap(code => [true, false].map(isDay => ({weatherCode:Number(code),isDay})));
 const softwareCheck = params.get('quality') === 'low';
+const pixelRatio = () => softwareCheck ? .5 : Math.min(devicePixelRatio, 1.5);
 const seed = params.has('seed') ? Number(params.get('seed')) >>> 0 : crypto.getRandomValues(new Uint32Array(1))[0];
 const random = createRandom(seed);
 const cloudField = createCloudField(random);
@@ -53,10 +61,26 @@ for (const [name, preset] of Object.entries(presets)) {
   preset.blizzard = name === 'blizzard' ? 1 : 0;
 }
 let key = 'sunset', current, target, paused = false, cycle = false, frames = 0, elapsed = 0, fps = 0;
-let flashAge = 99, nextFlash = 6;
-let renderer, camera, composer, clouds, skyMaterial, atmosphere, particles, grade, bloom, celestial, lightning, lightningPass, cloudAtmosphere, hdrLightning;
-let localFrame;
-const viewAim=new THREE.Vector3();
+let flashAge = 99, nextFlash = 6, sampleStart = 0, sampleFrames = 0;
+let renderer, camera, composer, sky, skyPass, clouds, cloudPass, skyMaterial, particles, grade, bloom, celestial, starCores, lightning, lightningPass, cloudAtmosphere, hdrLightning, sizeObserver, stats;
+let localFrame, starClock = Date.now();
+// Something outside the weather fields changed: view, size, scene or a resume.
+let dirty = true, sizeDirty = true;
+const viewAim=new THREE.Vector3(), sun=new THREE.Vector3(), moonDirection=new THREE.Vector3(), snowFog=new THREE.Color();
+const light = { lightColor: [] }, velocity = {};
+const cloudsVisible = createCloudGate(), shouldDraw = createDrawGate();
+const sizeChanged = createChangeCheck(), placeChanged = createChangeCheck(), stateChanged = createChangeCheck();
+const loop = createFrameLoop({
+  // Another workspace does not hide the document, so the shell reports it as `host`.
+  conditions: { ready: false, model: !embedded, document: !document.hidden, host: true, page: true, context: true },
+  frame,
+  request: callback => requestAnimationFrame(callback),
+  cancel: id => cancelAnimationFrame(id),
+  clock: () => performance.now(),
+  onStart() { dirty = true; sampleStart = performance.now(); sampleFrames = 0; },
+  // A strike cut off by a pause ends there, also on the separate HDR canvas.
+  onStop() { flashAge = 99; hdrLightning?.hide(); stats?.discard(); },
+});
 function aimCamera() {
   const tilt=rad(framingSettings(framing).tilt);
   viewAim.set(0,Math.cos(tilt),Math.sin(tilt));
@@ -180,7 +204,7 @@ function setScene(name, immediate = false) {
   if (!presets[name]) return;
   key = name;
   target = { ...presets[name] };
-  if (immediate || !current) current = { ...target };
+  if (immediate || !current) { current = { ...target }; dirty = true; }
   cycle = false;
   $('cycle').setAttribute('aria-pressed', false);
   $('title').textContent = target.title;
@@ -208,7 +232,7 @@ function togglePause() { paused = !paused; $('pause').textContent = paused ? 'Re
 function toggleOverlay() { $('weather').classList.toggle('hidden'); $('overlay').setAttribute('aria-pressed', !$('weather').classList.contains('hidden')); }
 
 function triggerFlash() {
-  if (!target?.lightning) return;
+  if (!target?.lightning || !loop.running) return;
   flashAge = 0;
   const point=lightning.trigger();
   grade.uniforms.get('flashPosition').value.set(point.x,1-point.y);
@@ -217,7 +241,7 @@ function triggerFlash() {
     const first = pts[0] || point;
     const last = pts[pts.length - 1] || point;
     const lateral = Math.abs(last.x - first.x) > Math.abs(last.y - first.y);
-    parent.postMessage({
+    post({
       type: 'atmosphere-lightning',
       x: point.x,
       y: point.y,
@@ -226,7 +250,7 @@ function triggerFlash() {
       lateral,
       branches: lightning.paths ? lightning.paths.length : 1,
       strength: target.lightning || 1,
-    }, location.origin);
+    });
   }
 }
 
@@ -237,22 +261,48 @@ function applyFraming() {
   aimCamera();
   camera.updateProjectionMatrix();
   camera.updateMatrixWorld(true);
+  dirty = true;
   $('framing').textContent = flat ? 'View: layered' : 'View: wide';
   $('framing').setAttribute('aria-pressed', String(flat));
 }
 function toggleFraming() { framing = framing === 'flat' ? 'wide' : 'flat'; applyFraming(); }
-
-async function init() {
-  renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' });
-  renderer.setPixelRatio(softwareCheck ? .5 : Math.min(devicePixelRatio, 1.5));
-  renderer.setSize(innerWidth, innerHeight);
-  renderer.toneMapping = THREE.NoToneMapping;
-  $('scene').append(renderer.domElement);
-  camera = new THREE.PerspectiveCamera(58, innerWidth/innerHeight, 1, 350000);
-  camera.position.copy(new Geodetic(rad(14.42),rad(50.08),180).toECEF());
+function placeCamera(latitude, longitude) {
+  if(!Number.isFinite(latitude) || !Number.isFinite(longitude) || !placeChanged(latitude,longitude))return;
+  camera.position.copy(new Geodetic(rad(longitude),rad(latitude),180).toECEF());
   camera.up.copy(Ellipsoid.WGS84.getSurfaceNormal(camera.position));
   localFrame=Ellipsoid.WGS84.getEastNorthUpFrame(camera.position);
   applyFraming();
+}
+// Runs right before a frame. Resizing a canvas also clears it, so doing it from the
+// observer would show an empty sky until the next frame arrives.
+function applySize() {
+  const ratio=pixelRatio();
+  if(!sizeDirty && ratio===renderer.getPixelRatio())return;
+  sizeDirty=false;
+  const width=Math.max(1,$('scene').clientWidth),height=Math.max(1,$('scene').clientHeight);
+  if(!sizeChanged(width,height,ratio))return;
+  if(ratio!==renderer.getPixelRatio())renderer.setPixelRatio(ratio);
+  camera.aspect=width/height;camera.updateProjectionMatrix();
+  composer.setSize(width,height);particles.resize(width,height);lightning.resize(width,height);
+  grade.uniforms.get('viewAspect').value=width/height;
+  dirty=true;
+}
+
+async function init() {
+  // Every pass covers the whole screen or blends over it, so no depth is needed.
+  renderer = new THREE.WebGLRenderer({ antialias: false, depth: false, powerPreference: 'high-performance' });
+  renderer.setPixelRatio(pixelRatio());
+  renderer.setSize(innerWidth, innerHeight);
+  renderer.toneMapping = THREE.NoToneMapping;
+  $('scene').append(renderer.domElement);
+  renderer.domElement.addEventListener('webglcontextlost',()=>loop.set('context',false),listen);
+  renderer.domElement.addEventListener('webglcontextrestored',()=>{
+    // Three restores its GL state first. Queries and extensions belong to the old context.
+    stats?.restore();
+    loop.set('context',true);
+  },listen);
+  camera = new THREE.PerspectiveCamera(58, innerWidth/innerHeight, 1, 350000);
+  placeCamera(50.08,14.42);
   const scene = new THREE.Scene();
   const [textures, weather, shape, detail, turbulence, stbn, starMap, moonMap, starCoresData] = await Promise.all([
     new PrecomputedTexturesLoader({ format: 'binary', combinedScattering: true, higherOrderScattering: true }).loadAsync('./atmosphere'),
@@ -262,8 +312,9 @@ async function init() {
     new THREE.TextureLoader().loadAsync('./sky/nasa-moon-2k.jpg'),
     fetch('./sky/nasa-star-cores.bin').then(response=>{if(!response.ok)throw new Error('Unable to load star cores');return response.arrayBuffer();}),
   ]);
+  if(loop.disposed)return;
   skyMaterial = new SkyMaterial({ ...textures, ground: false, sun: false, groundAlbedo: new THREE.Color(.015,.017,.02), moon: false, sunAngularRadius: .008 });
-  const sky = new THREE.Mesh(new THREE.PlaneGeometry(2,2), skyMaterial);
+  sky = new THREE.Mesh(new THREE.PlaneGeometry(2,2), skyMaterial);
   sky.frustumCulled = false;
   scene.add(sky);
   starMap.colorSpace=THREE.SRGBColorSpace;
@@ -273,7 +324,7 @@ async function init() {
   moonMap.colorSpace=THREE.SRGBColorSpace;
   moonMap.wrapS=THREE.RepeatWrapping;
   celestial = new CelestialSky(scene, seed, starMap, moonMap);
-  const starCores = new StarCores(scene,starCoresData,celestial.material.uniforms);
+  starCores = new StarCores(scene,starCoresData,celestial.material.uniforms);
   cloudAtmosphere = new AtmosphereParameters();
   clouds = new CloudsEffect(camera,undefined,cloudAtmosphere);
   Object.assign(clouds, textures);
@@ -293,18 +344,19 @@ async function init() {
   clouds.shapeDetailOffset.fromArray(cloudField.detail);
   clouds.shapeRepeat.setScalar(.00055);
   clouds.localWeatherOffset.fromArray(cloudField.weather);
-  atmosphere = new AerialPerspectiveEffect(camera, { ...textures, sky: false, ground: false, moon: false });
-  atmosphere.stbnTexture = stbn;
-  const routeClouds = () => {
-    atmosphere.overlay = clouds.atmosphereOverlay;
-    atmosphere.shadow = clouds.atmosphereShadow;
-    atmosphere.shadowLength = clouds.atmosphereShadowLength;
-  };
-  clouds.events.addEventListener('change',routeClouds);
-  routeClouds();
-  composer = new EffectComposer(renderer,{ frameBufferType:THREE.HalfFloatType, multisampling:0 });
-  composer.addPass(new RenderPass(scene,camera));
-  composer.addPass(new EffectPass(camera,clouds,atmosphere));
+  // There is no geometry for an aerial-perspective effect to shade, only sky behind
+  // the clouds. Their own composite is the same blend without that large shader.
+  clouds.skipRendering = false;
+  composer = new EffectComposer(renderer,{ frameBufferType:THREE.HalfFloatType, multisampling:0, depthBuffer:false });
+  skyPass = new RenderPass(scene,camera);
+  composer.addPass(skyPass);
+  // For the same reason every cloud ray ends at the far plane. One constant texel
+  // replaces a full-resolution depth target and its copy in every frame.
+  const farDepth = new THREE.DataTexture(new Uint8Array([255]),1,1,THREE.RedFormat);
+  farDepth.needsUpdate = true;
+  cloudPass = new EffectPass(camera,clouds);
+  cloudPass.setDepthTexture(farDepth);
+  composer.addPass(cloudPass);
   lightning = new Lightning(createRandom(seed ^ 0x85ebca6b));
   lightningPass = new RenderPass(lightning.scene,lightning.camera);
   lightningPass.clearPass.enabled=false;
@@ -316,103 +368,143 @@ async function init() {
   // full-resolution half-float framebuffer write/read between the last two.
   composer.addPass(new EffectPass(camera,bloom,new ToneMappingEffect({ mode:ToneMappingMode.AGX }),grade));
   particles = new Precipitation(renderer, createRandom(seed ^ 0x9e3779b9));
-  hdrLightning = new HDRLightning($('scene'));
   setScene(presets[params.get('scene')] ? params.get('scene') : 'sunset',true);
-  const resize = () => {
-    const width=Math.max(1,$('scene').clientWidth),height=Math.max(1,$('scene').clientHeight);
-    camera.aspect=width/height;camera.updateProjectionMatrix();
-    composer.setSize(width,height);particles.resize(width,height);lightning.resize(width,height);
-    grade.uniforms.get('viewAspect').value=width/height;
-  };
-  new ResizeObserver(resize).observe($('scene'));
-  resize();
-  window.lab = { ready:true, setScene, flash:triggerFlash, freezeFlash:false,
+  sizeObserver = new ResizeObserver(()=>{sizeDirty=true;});
+  sizeObserver.observe($('scene'));
+  applySize();
+  window.lab = { ready:true, setScene, flash:triggerFlash, freezeFlash:false, dispose,
     settleFrame: () => new Promise(resolve => requestAnimationFrame(() => {
       renderer.getContext().finish();
       requestAnimationFrame(resolve);
     })),
     diagnostics:()=>({ frames, fps:Math.round(fps), errors, scroll:document.documentElement.scrollHeight>innerHeight || document.documentElement.scrollWidth>innerWidth,
       width:innerWidth,height:innerHeight,scene:key,seed,framing,horizonClearance:framingSettings(framing).tilt-camera.fov/2,light:lightComposition(current.elevation,current.azimuth,current.night,current.blizzard,current.snow),snow:current.snow,blizzard:current.blizzard,night:current.night,rain:current.rain,lightning:target.lightning,weatherCode:target.weatherCode,coverage:target.coverage,wind:target.wind,canvas:[renderer.domElement.width,renderer.domElement.height],cssSize:[renderer.domElement.clientWidth,renderer.domElement.clientHeight],celestialViewport:celestial.material.uniforms.viewport.value.toArray(),cloudOffset:clouds.localWeatherOffset.toArray(),shapeOffset:clouds.shapeOffset.toArray(),renderer:renderer.getContext().getParameter(renderer.getContext().getExtension('WEBGL_debug_renderer_info')?.UNMASKED_RENDERER_WEBGL || renderer.getContext().RENDERER),
-      hdr:hdrLightning.diagnostics(),
-      moon:{fraction:celestial.lunar.fraction,altitude:celestial.lunar.altitude,angularRadius:celestial.lunar.angularRadius},
+      hdr:hdrLightning ? hdrLightning.diagnostics() : {enabled:false,reason:'No storm yet'},
+      moon:moonState(),
       textures:renderer.info.memory.textures,programs:renderer.info.programs.length,paused,elapsed }) };
+  if(params.has('perf')) {
+    stats = createFrameStats(renderer.getContext(),()=>performance.now());
+    renderer.info.autoReset = false;
+    window.lab.perf = () => ({ running:loop.running, conditions:loop.conditions, pauses:loop.pauses, ...stats.read(),
+      drawCalls:renderer.info.render.calls, skyPass:skyPass.enabled, cloudPass:cloudPass.enabled,
+      canvas:[renderer.domElement.width,renderer.domElement.height], pixelRatio:renderer.getPixelRatio(),
+      geometries:renderer.info.memory.geometries, textures:renderer.info.memory.textures, programs:renderer.info.programs.length });
+  }
   $('loading').classList.add('hidden');
-  if(embedded)parent.postMessage({type:'atmosphere-ready'},location.origin);
-  const sun=new THREE.Vector3(), moonDirection=new THREE.Vector3(), snowFog=new THREE.Color();
-  let starClock=Date.now();
-  let previous=performance.now(), sampleStart=previous, sampleFrames=0;
-  renderer.setAnimationLoop(now=>{
-    const dt=Math.min((now-previous)/1000,.08); previous=now;
-    if(embedded && !liveModel)return;
-    if(embedded && previewIndex<0 && liveModel && Math.floor(Date.now()/60000)!==lastLiveMinute) applyLiveModel(liveModel);
-
-    if (!paused) {
-      elapsed+=dt;starClock=Date.now();
-      if(cycle) {
-        const direction=['sunrise','snow','night','cloudy-night'].includes(key)?1:-1;
-        target.elevation+=direction*dt*.18;
-        if(target.elevation>12 || target.elevation< -12) { cycle=false; $('cycle').setAttribute('aria-pressed',false); }
-        $('sun').value=target.elevation;updateLabels();
-      }
-      for(const field of ['elevation','azimuth','coverage','exposure','wind','rain','snow','night','density','height','fog','blizzard'])
-        current[field]=THREE.MathUtils.damp(current[field],target[field],1.25,dt);
-      if(target.lightning>.5&&elapsed>nextFlash) { triggerFlash();nextFlash=elapsed+7+random()*11; }
-      if(!window.lab.freezeFlash) flashAge+=dt;
-    }
-    const flash = lightningPulse(flashAge);
-    lightning.update(flash);lightningPass.enabled=flash>.002;
-    const light = lightComposition(current.elevation,current.azimuth,current.night,current.blizzard,current.snow);
-    const elev=rad(current.elevation), az=rad(current.azimuth);
-    sun.set(Math.sin(az)*Math.cos(elev),Math.cos(az)*Math.cos(elev),Math.sin(elev)).transformDirection(localFrame);
-    skyMaterial.sunDirection.copy(sun); atmosphere.sunDirection.copy(sun);
-    celestial.update(elapsed,current,light,camera,starClock);
-    starCores.update(current.night);
-    const lunar=celestial.lunar;
-    const moonlight=lunar.fraction*lunar.fraction;
-    // Soft ambient fill keeps moonless overcast readable. Direct moonlight still
-    // follows the composed Moon; the fill does not expose stars through clouds.
-    moonDirection.set(light.x*2-1,light.y*2-1,.5).unproject(camera).sub(camera.position).normalize();
-    if(moonlight>.01)moonDirection.copy(celestial.material.uniforms.moonDirection.value);
-    clouds.sunDirection.copy(sun).lerp(moonDirection,current.night).normalize();
-    const cloudLight=THREE.MathUtils.lerp(1,.035+.025*moonlight,current.night);
-    const skyLight=THREE.MathUtils.lerp(1,.25,current.night);
-    cloudAtmosphere.sunRadianceToRelativeLuminance.copy(AtmosphereParameters.DEFAULT.sunRadianceToRelativeLuminance).multiplyScalar(cloudLight);
-    cloudAtmosphere.skyRadianceToRelativeLuminance.copy(AtmosphereParameters.DEFAULT.skyRadianceToRelativeLuminance).multiplyScalar(skyLight);
-    clouds.skyLightScale=THREE.MathUtils.lerp(1,.6,current.night);
-    clouds.coverage=current.coverage;
-    clouds.cloudLayers[0].densityScale=current.density;
-    clouds.cloudLayers[1].densityScale=current.density*.7;
-    clouds.cloudLayers[1].height=current.height;
-    const velocity = cloudVelocity(elapsed, current.wind, cloudField.phase);
-    clouds.localWeatherVelocity.set(velocity.x*.000025,velocity.y*.000025);
-    clouds.shapeVelocity.set(velocity.x*.00015,velocity.y*.00015,.000025*current.wind);
-    clouds.shapeDetailVelocity.set(velocity.x*.00019,velocity.y*.00019,.000037*current.wind);
-    // At full night the celestial plane is opaque and replaces every sky pixel.
-    // Keep the atmospheric sky throughout dawn/dusk blending.
-    sky.visible=current.night!==1;
-    snowFog.setRGB(.39+light.warmth*.045*(1-current.blizzard)-current.blizzard*.19,.44-current.blizzard*.20,.51-light.warmth*.045*(1-current.blizzard)-current.blizzard*.205);
-    grade.uniforms.get('snowHaze').value=light.haze;
-    grade.uniforms.get('snowFogColor').value.copy(snowFog);
-    renderer.toneMappingExposure=current.exposure;
-    grade.uniforms.get('fogAmount').value=current.fog;
-    grade.uniforms.get('nightOvercast').value=current.night*THREE.MathUtils.smoothstep(current.coverage,.68,.93);
-    grade.uniforms.get('nightAmount').value=current.night*.42*(1-Math.min(flash,1)*.9);
-    grade.uniforms.get('flashAmount').value=flash;
-    const frameDt=paused?0:dt;
-    grade.uniforms.get('fogMotion').value.x+=frameDt*(.012+current.wind*.0012);
-    grade.uniforms.get('fogMotion').value.y+=frameDt*.006;
-    composer.render(frameDt);
-    particles.render(elapsed,current.rain,current.snow,current.wind,flash,light,snowFog,current.blizzard);
-    hdrLightning.render(lightning,flash,renderer.domElement.width,renderer.domElement.height);
-    frames++;sampleFrames++;
-    if (embedded && notifyRendered) { parent.postMessage({type:'atmosphere-rendered'},location.origin); notifyRendered=false; }
-    if(now-sampleStart>1000){fps=sampleFrames*1000/(now-sampleStart);$('fps').textContent=`${Math.round(fps)} FPS · WEBGL2`;sampleStart=now;sampleFrames=0;}
-  });
+  post({type:'atmosphere-ready'});
+  loop.set('ready',true);
 }
 
-document.querySelectorAll('[data-scene]').forEach(button=>button.addEventListener('click',()=>setScene(button.dataset.scene)));
-$('sun').addEventListener('input',e=>{target.elevation=+e.target.value;cycle=false;$('cycle').setAttribute('aria-pressed',false);updateLabels();});
-$('clouds').addEventListener('input',e=>{target.coverage=+e.target.value;updateLabels();});
+// Everything that follows from the eased weather, the view and, at night, the time.
+function applyWeather() {
+  lightComposition(current.elevation,current.azimuth,current.night,current.blizzard,current.snow,light);
+  const elev=rad(current.elevation), az=rad(current.azimuth);
+  sun.set(Math.sin(az)*Math.cos(elev),Math.cos(az)*Math.cos(elev),Math.sin(elev)).transformDirection(localFrame);
+  skyMaterial.sunDirection.copy(sun);
+  celestial.update(elapsed,current,light,camera,starClock);
+  starCores.update(current.night);
+  const lunar=celestial.lunar;
+  const moonlight=lunar.fraction*lunar.fraction;
+  // Soft ambient fill keeps moonless overcast readable. Direct moonlight still
+  // follows the composed Moon; the fill does not expose stars through clouds.
+  moonDirection.set(light.x*2-1,light.y*2-1,.5).unproject(camera).sub(camera.position).normalize();
+  if(moonlight>.01)moonDirection.copy(celestial.material.uniforms.moonDirection.value);
+  clouds.sunDirection.copy(sun).lerp(moonDirection,current.night).normalize();
+  const cloudLight=THREE.MathUtils.lerp(1,.035+.025*moonlight,current.night);
+  const skyLight=THREE.MathUtils.lerp(1,.25,current.night);
+  cloudAtmosphere.sunRadianceToRelativeLuminance.copy(AtmosphereParameters.DEFAULT.sunRadianceToRelativeLuminance).multiplyScalar(cloudLight);
+  cloudAtmosphere.skyRadianceToRelativeLuminance.copy(AtmosphereParameters.DEFAULT.skyRadianceToRelativeLuminance).multiplyScalar(skyLight);
+  clouds.skyLightScale=THREE.MathUtils.lerp(1,.6,current.night);
+  clouds.coverage=current.coverage;
+  clouds.cloudLayers[0].densityScale=current.density;
+  clouds.cloudLayers[1].densityScale=current.density*.7;
+  clouds.cloudLayers[1].height=current.height;
+  // At full night the celestial plane is opaque and replaces every sky pixel.
+  // Keep the atmospheric sky throughout dawn/dusk blending.
+  sky.visible=current.night!==1;
+  snowFog.setRGB(.39+light.warmth*.045*(1-current.blizzard)-current.blizzard*.19,.44-current.blizzard*.20,.51-light.warmth*.045*(1-current.blizzard)-current.blizzard*.205);
+  grade.uniforms.get('snowHaze').value=light.haze;
+  grade.uniforms.get('snowFogColor').value.copy(snowFog);
+  renderer.toneMappingExposure=current.exposure;
+  grade.uniforms.get('fogAmount').value=current.fog;
+  grade.uniforms.get('nightOvercast').value=current.night*THREE.MathUtils.smoothstep(current.coverage,.68,.93);
+}
+
+function frame(now,dt) {
+  const started=stats && performance.now();
+  if(stats)renderer.info.reset();
+  if(embedded && previewIndex<0 && Math.floor(Date.now()/60000)!==lastLiveMinute) applyLiveModel(liveModel,false);
+  applySize();
+  let changed=dirty;dirty=false;
+  if (!paused) {
+    elapsed+=dt;starClock=Date.now();
+    if(cycle) {
+      const direction=['sunrise','snow','night','cloudy-night'].includes(key)?1:-1;
+      target.elevation+=direction*dt*.18;
+      if(target.elevation>12 || target.elevation< -12) { cycle=false; $('cycle').setAttribute('aria-pressed',false); }
+      $('sun').value=target.elevation;updateLabels();
+    }
+    if(approach(current,target,dt))changed=true;
+    if(target.lightning>.5&&elapsed>nextFlash) { triggerFlash();nextFlash=elapsed+7+random()*11; }
+    if(!window.lab.freezeFlash) flashAge+=dt;
+  }
+  const night=current.night!==0, frameDt=paused?0:dt, flash=lightningPulse(flashAge);
+  // Stars turn and the Moon moves, but settled daylight depends on nothing else.
+  if(changed||night)applyWeather();
+  lightning.update(flash);lightningPass.enabled=flash>.002;
+  if(target.lightning&&!hdrLightning)hdrLightning=new HDRLightning($('scene'));
+  cloudVelocity(elapsed,current.wind,cloudField.phase,velocity);
+  clouds.localWeatherVelocity.set(velocity.x*.000025,velocity.y*.000025);
+  clouds.shapeVelocity.set(velocity.x*.00015,velocity.y*.00015,.000025*current.wind);
+  clouds.shapeDetailVelocity.set(velocity.x*.00019,velocity.y*.00019,.000037*current.wind);
+  grade.uniforms.get('nightAmount').value=current.night*.42*(1-Math.min(flash,1)*.9);
+  grade.uniforms.get('flashAmount').value=flash;
+  grade.uniforms.get('fogMotion').value.x+=frameDt*(.012+current.wind*.0012);
+  grade.uniforms.get('fogMotion').value.y+=frameDt*.006;
+  const cloudy=cloudPass.enabled=cloudsVisible(current.coverage);
+  if(!cloudy) {
+    // CloudsEffect moves its field while rendering. Keep an empty one drifting too.
+    clouds.localWeatherOffset.addScaledVector(clouds.localWeatherVelocity,frameDt);
+    clouds.shapeOffset.addScaledVector(clouds.shapeVelocity,frameDt);
+    clouds.shapeDetailOffset.addScaledVector(clouds.shapeDetailVelocity,frameDt);
+  }
+  // A clear, dry, settled day is a still image: the canvas already shows it.
+  const draw=shouldDraw(changed||notifyRendered||cloudy||night||flash>0||current.fog>0||current.rain>0||current.snow>0);
+  if(draw) {
+    stats?.begin(started);
+    // The composer leaves the sky in its first buffer and the cloud pass writes the
+    // second, so clouds can move across a settled day without redrawing the sky.
+    skyPass.enabled=changed||night||!cloudy;
+    composer.render(frameDt);
+  }
+  particles.render(elapsed,current.rain,current.snow,current.wind,flash,light,snowFog,current.blizzard);
+  hdrLightning?.render(lightning,flash,renderer.domElement.width,renderer.domElement.height);
+  frames++;sampleFrames++;
+  if (notifyRendered) { post({type:'atmosphere-rendered'}); notifyRendered=false; }
+  if(now-sampleStart>1000){fps=sampleFrames*1000/(now-sampleStart);if(!embedded)$('fps').textContent=`${Math.round(fps)} FPS · WEBGL2`;sampleStart=now;sampleFrames=0;}
+  stats?.end(draw);
+}
+
+// By day no frame needs the Moon, so diagnostics brings it up to date themselves.
+function moonState() {
+  const {lunar}=celestial;
+  lunar.update(starClock,camera.position);
+  return {fraction:lunar.fraction,altitude:lunar.altitude,angularRadius:lunar.angularRadius};
+}
+function dispose() {
+  if(loop.disposed)return;
+  loop.dispose();
+  listeners.abort();
+  sizeObserver?.disconnect();
+  hdrLightning?.dispose();
+  composer?.dispose();
+  // Losing the context returns all GPU memory now, not at some later collection.
+  renderer?.dispose();renderer?.forceContextLoss();
+}
+
+document.querySelectorAll('[data-scene]').forEach(button=>button.addEventListener('click',()=>setScene(button.dataset.scene),listen));
+$('sun').addEventListener('input',e=>{target.elevation=+e.target.value;cycle=false;$('cycle').setAttribute('aria-pressed',false);updateLabels();},listen);
+$('clouds').addEventListener('input',e=>{target.coverage=+e.target.value;updateLabels();},listen);
 function toggleDayNight() {
   if(!target)return;
   cycle=false;$('cycle').setAttribute('aria-pressed',false);
@@ -422,26 +514,24 @@ function toggleDayNight() {
   $('day-night').setAttribute('aria-pressed',Boolean(target.night));
   $('sun').value=target.elevation;updateLabels();
 }
-function notifyWeatherState() {
-  if (embedded) {
-    parent.postMessage({
-      type: 'atmosphere-state',
-      state: {
-        rain: target.rain,
-        snow: target.snow,
-        wind: target.wind,
-        night: target.night,
-        fog: target.fog || 0,
-        lightning: target.lightning || 0,
-        blizzard: target.blizzard || 0,
-        hail: target.hail || 0,
-        weatherCode: target.weatherCode,
-        preview: previewIndex >= 0,
-      },
-    }, location.origin);
-  }
+// Always answers the shell. The minute tick (requested = false) speaks up only when
+// something other than the sun's height changed.
+function notifyWeatherState(requested = true) {
+  const state = {
+    rain: target.rain,
+    snow: target.snow,
+    wind: target.wind,
+    night: target.night,
+    fog: target.fog || 0,
+    lightning: target.lightning || 0,
+    blizzard: target.blizzard || 0,
+    hail: target.hail || 0,
+    weatherCode: target.weatherCode,
+    preview: previewIndex >= 0,
+  };
+  if (stateChanged(...Object.values(state)) || requested) post({ type: 'atmosphere-state', state });
 }
-function applyLiveModel(model) {
+function applyLiveModel(model, requested = true) {
   if(!model || !renderer || !current)return;
   const next=weatherScene(model.current,model.location);
   if(!next)return;
@@ -450,17 +540,12 @@ function applyLiveModel(model) {
   liveModel=model;lastLiveMinute=Math.floor(Date.now()/60000);
   if(moved)previewIndex=-1;
   if(previewIndex>=0)return;
-  key='live';target=next;cycle=false;notifyRendered=true;
-  const latitude=model.location?.latitude, longitude=model.location?.longitude;
-  if(Number.isFinite(latitude) && Number.isFinite(longitude)){
-    camera.position.copy(new Geodetic(rad(longitude),rad(latitude),180).toECEF());
-    camera.up.copy(Ellipsoid.WGS84.getSurfaceNormal(camera.position));
-    localFrame=Ellipsoid.WGS84.getEastNorthUpFrame(camera.position);
-    applyFraming();
-  }
-  if(first)current={...target};
+  key='live';target=next;cycle=false;
+  if(requested)notifyRendered=true;
+  placeCamera(model.location?.latitude,model.location?.longitude);
+  if(first){current={...target};dirty=true;loop.set('model',true);}
   if(!next.lightning)flashAge=99;
-  notifyWeatherState();
+  notifyWeatherState(requested);
 }
 function previewWindSpeed(info) {
   if (!info) return 8;
@@ -485,18 +570,23 @@ function stepPreview(step) {
   notifyWeatherState();
 }
 window.addEventListener('message',event=>{
-  if(!embedded || event.source!==parent || event.origin!==location.origin)return;
-  if(event.data?.type==='weather-model')applyLiveModel(event.data.model);
+  if(!embedded || event.source!==parent || !channel.accepts(event.origin))return;
+  const visible=readVisibility(event.data);
+  if(visible!==null)loop.set('host',visible);
+  else if(event.data?.type==='weather-model')applyLiveModel(event.data.model);
   else if(event.data?.type==='atmosphere-step')stepPreview(event.data.step);
   else if(event.data?.type==='atmosphere-live'){previewIndex=-1;applyLiveModel(liveModel);}
   else if(event.data?.type==='atmosphere-flash')triggerFlash();
-});
-$('day-night').addEventListener('click',toggleDayNight);
-$('framing').addEventListener('click',toggleFraming);
-$('pause').addEventListener('click',togglePause);
-$('overlay').addEventListener('click',toggleOverlay);
-$('cycle').addEventListener('click',()=>{cycle=!cycle;$('cycle').setAttribute('aria-pressed',cycle);});
-$('close').addEventListener('click',()=>window.close());
+},listen);
+document.addEventListener('visibilitychange',()=>loop.set('document',!document.hidden),listen);
+window.addEventListener('pagehide',event=>{ if(event.persisted)loop.set('page',false); else dispose(); },listen);
+window.addEventListener('pageshow',()=>loop.set('page',true),listen);
+$('day-night').addEventListener('click',toggleDayNight,listen);
+$('framing').addEventListener('click',toggleFraming,listen);
+$('pause').addEventListener('click',togglePause,listen);
+$('overlay').addEventListener('click',toggleOverlay,listen);
+$('cycle').addEventListener('click',()=>{cycle=!cycle;$('cycle').setAttribute('aria-pressed',cycle);},listen);
+$('close').addEventListener('click',()=>window.close(),listen);
 window.addEventListener('keydown',e=>{
   if(embedded || e.target instanceof HTMLInputElement) return;
   if(['1','2','3','4','5','6','7','8','9'].includes(e.key))setScene(Object.keys(presets)[+e.key-1]);
@@ -506,5 +596,13 @@ window.addEventListener('keydown',e=>{
   if(e.key.toLowerCase()==='v')toggleFraming();
   if(e.key.toLowerCase()==='n')toggleDayNight();
   if(e.key.toLowerCase()==='l')triggerFlash();
+},listen);
+init().catch(error=>{
+  if(loop.disposed)return;
+  dispose();
+  post({type:'atmosphere-error'});
+  window.labError=String(error.stack||error);
+  console.error(error);
+  $('loading').querySelector('p').textContent='The sky could not load';
+  $('loading').querySelector('small').textContent=error.message;
 });
-init().catch(error=>{ if(embedded)parent.postMessage({type:'atmosphere-error'},location.origin); window.labError=String(error.stack||error); console.error(error);$('loading').querySelector('p').textContent='The sky could not load';$('loading').querySelector('small').textContent=error.message; });

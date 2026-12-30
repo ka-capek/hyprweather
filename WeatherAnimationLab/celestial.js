@@ -101,18 +101,24 @@ export class CelestialSky {
     scene.add(this.mesh);
   }
   update(time, state, light, camera, now) {
-    this.lunar.update(now, camera.position);
-    this.mesh.visible = state.night !== 0 || light.sun !== 0 || state.blizzard !== 1;
+    const night = state.night !== 0;
+    this.mesh.visible = night || light.sun !== 0;
     if (!this.mesh.visible) return;
     const u = this.material.uniforms;
-    u.time.value = time;
-    u.projectionInverse.value.copy(camera.projectionMatrixInverse);
-    u.cameraRotation.value.setFromMatrix4(camera.matrixWorld);
-    u.sidereal.value=siderealAngle(now);
     u.night.value = state.night;
     u.lightPosition.value.set(light.x, light.y);
     u.sunAmount.value = light.sun;
     u.moonAmount.value = light.moon;
+    u.warmth.value = light.warmth;
+    u.snowAmount.value = state.snow;
+    // By day the shader draws the sun only. Everything below places the stars and
+    // the Moon, so the ephemeris rests until dusk.
+    if (!night) return;
+    this.lunar.update(now, camera.position);
+    u.time.value = time;
+    u.projectionInverse.value.copy(camera.projectionMatrixInverse);
+    u.cameraRotation.value.setFromMatrix4(camera.matrixWorld);
+    u.sidereal.value=siderealAngle(now);
     // Relocate the whole lunar frame, including sunlight and surface normals:
     // the real phase and near-side texture survive artistic screen placement.
     u.moonDirection.value.set(light.x*2-1,Math.max(.78,light.y)*2-1,.5)
@@ -126,7 +132,5 @@ export class CelestialSky {
     // size; phase, libration and distance variation remain real.
     u.moonRadius.value = this.lunar.angularRadius*2.4;
     u.moonFraction.value = this.lunar.fraction;
-    u.warmth.value = light.warmth;
-    u.snowAmount.value = state.snow;
   }
 }

@@ -5,7 +5,7 @@ export class Lightning {
   constructor(random){
     this.random=random;this.scene=new THREE.Scene();
     this.camera=new THREE.OrthographicCamera(0,1,1,0,-1,1);
-    this.meshes=[];this.width=1;this.height=1;
+    this.meshes=[];this.width=1;this.height=1;this.lit=false;
     this.material=new THREE.ShaderMaterial({
       uniforms:{pulse:{value:0}},transparent:true,depthTest:false,depthWrite:false,
       blending:THREE.AdditiveBlending,toneMapped:false,side:THREE.DoubleSide,
@@ -18,8 +18,10 @@ export class Lightning {
           gl_FragColor=vec4(energy*pulse*vStrength,1.-smoothstep(.7,1.,d));}`,
     });
   }
-  trigger(){this.paths=lightningPaths(this.random);this.rebuild();return this.paths[0].points[24];}
-  resize(width,height){this.width=width;this.height=height;if(this.paths)this.rebuild();}
+  trigger(){this.paths=lightningPaths(this.random);this.lit=true;this.rebuild();return this.paths[0].points[24];}
+  // Width depends on the viewport, so a bolt on screen is rebuilt. A finished one
+  // is not: the next strike builds its own geometry anyway.
+  resize(width,height){this.width=width;this.height=height;if(this.lit)this.rebuild();}
   rebuild(){
     for(const mesh of this.meshes){this.scene.remove(mesh);mesh.geometry.dispose();}
     this.meshes=[];
@@ -48,5 +50,5 @@ export class Lightning {
       const mesh=new THREE.Mesh(geometry,this.material);mesh.frustumCulled=false;this.scene.add(mesh);this.meshes.push(mesh);
     }
   }
-  update(pulse){this.material.uniforms.pulse.value=pulse;}
+  update(pulse){this.material.uniforms.pulse.value=pulse;this.lit=pulse>0;}
 }
